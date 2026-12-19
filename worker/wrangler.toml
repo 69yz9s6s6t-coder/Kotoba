@@ -3,7 +3,7 @@ main = "index.mjs"
 compatibility_date = "2026-12-01"
 [vars]
 ALLOWED_ORIGINS = "https://69yz9s6s6t-coder.github.io"
-GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 DAILY_LIMIT = "60"
 
 [[durable_objects.bindings]]
