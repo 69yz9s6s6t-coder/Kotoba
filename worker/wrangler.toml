@@ -13,3 +13,4 @@ class_name = "Quota"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Quota"]
+# Redeploy worker
