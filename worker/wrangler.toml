@@ -1,0 +1,15 @@
+name = "kotoba-ai"
+main = "index.mjs"
+compatibility_date = "2026-12-01"
+[vars]
+ALLOWED_ORIGINS = "https://69yz9s6s6t-coder.github.io"
+GEMINI_MODEL = "gemini-3.8-flash"
+DAILY_LIMIT = "60"
+
+[[durable_objects.bindings]]
+name = "QUOTA"
+class_name = "Quota"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Quota"]
