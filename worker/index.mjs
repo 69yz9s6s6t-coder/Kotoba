@@ -10,9 +10,40 @@ const rowSchema={type:'object',properties:{term:{type:'string'},note:{type:'stri
 const richProps={senses:{type:'array',items:{type:'object',properties:{meaning:{type:'string'},examples:{type:'array',items:exSchema}},required:['meaning','examples']}},patterns:{type:'array',items:rowSchema},comparisons:{type:'array',items:rowSchema},verbPairs:{type:'array',items:rowSchema}};
 const generateSchema={type:'object',properties:{...props(generateFields),...richProps,examples:{type:'array',items:{type:'object',properties:{ja:{type:'string'},zh:{type:'string'}},required:['ja','zh']}}},required:[...generateFields,'examples',...Object.keys(richProps)]};
 const gradeSchema={type:'object',properties:{...props(gradeFields),correct:{type:'boolean'}},required:[...gradeFields,'correct']};
+const TTS_FREE=1000000,TTS_CAP=900000,TTS_DAILY=80,TTS_MINUTE=20;
+const ttsKeys=()=>{let now=new Date().toISOString();return {day:'d'+now.slice(0,10),minute:'m'+now.slice(0,16),month:now.slice(0,7)}};
 export class Quota {
- constructor(ctx){this.ctx=ctx;this.sql=ctx.storage.sql;this.sql.exec('CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, count INTEGER NOT NULL)')}
- async fetch(request){let {day,minute,limit}=await request.json();let read=k=>Number(this.sql.exec('SELECT count FROM counters WHERE name=?',k).toArray()[0]?.count||0);if(read(day)>=limit||read(minute)>=20)return new Response('limit',{status:429});this.sql.exec('DELETE FROM counters WHERE name NOT IN (?,?)',day,minute);for(let k of [day,minute])this.sql.exec('INSERT INTO counters (name,count) VALUES (?,1) ON CONFLICT(name) DO UPDATE SET count=count+1',k);return new Response('ok')}
+ constructor(ctx){this.ctx=ctx;this.sql=ctx.storage.sql;this.sql.exec('CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, count INTEGER NOT NULL)');this.sql.exec('CREATE TABLE IF NOT EXISTS tts_monthly (month TEXT PRIMARY KEY, count INTEGER NOT NULL)')}
+ async fetch(request){
+  let body=await request.json();
+  let read=k=>Number(this.sql.exec('SELECT count FROM counters WHERE name=?',k).toArray()[0]?.count||0);
+  if(body.kind==='tts-status'||body.kind==='tts-reserve'){
+   let {day,minute,month}=ttsKeys();
+   let count=()=>Number(this.sql.exec('SELECT count FROM tts_monthly WHERE month=?',month).toArray()[0]?.count||0);
+   let usage=()=>({month,zone:'UTC',used:count(),free:TTS_FREE,cap:TTS_CAP,dailyUsed:read(day),dailyCap:TTS_DAILY,minuteCap:TTS_MINUTE});
+   if(body.kind==='tts-status')return response(usage());
+   let chars=body.chars;
+   if(!Number.isInteger(chars)||chars<1||chars>200)return response({error:'invalid characters'},400);
+   let reserve=()=>{
+    if(count()+chars>TTS_CAP)return response({error:'本月語音已達安全上限；已儲存音訊仍可播放。',usage:usage()},429);
+    if(read(day)>=TTS_DAILY||read(minute)>=TTS_MINUTE)return response({error:'今日或每分鐘語音生成額度已達上限；已儲存音訊仍可播放。',usage:usage()},429);
+    this.sql.exec('DELETE FROM counters WHERE name NOT IN (?,?)',day,minute);
+    for(let k of [day,minute])this.sql.exec('INSERT INTO counters (name,count) VALUES (?,1) ON CONFLICT(name) DO UPDATE SET count=count+1',k);
+    this.sql.exec('INSERT INTO tts_monthly (month,count) VALUES (?,?) ON CONFLICT(month) DO UPDATE SET count=count+excluded.count',month,chars);
+    return response(usage());
+   };
+   return this.ctx.storage.transactionSync(reserve);
+  }
+  let {day,minute,limit}=body;
+  if(read(day)>=limit||read(minute)>=20)return new Response('limit',{status:429});
+  this.sql.exec('DELETE FROM counters WHERE name NOT IN (?,?)',day,minute);
+  for(let k of [day,minute])this.sql.exec('INSERT INTO counters (name,count) VALUES (?,1) ON CONFLICT(name) DO UPDATE SET count=count+1',k);
+  return new Response('ok');
+ }
+}
+async function ttsUsage(env,out){
+ try{let stub=env.QUOTA.get(env.QUOTA.idFromName('tts-global'));let r=await stub.fetch('https://quota.internal/',{method:'POST',body:JSON.stringify({kind:'tts-status'})});if(!r.ok)throw Error();return out({data:{...await r.json(),configured:!!env.GOOGLE_TTS_SERVICE_ACCOUNT}})}
+ catch{return out({error:'無法查詢語音使用量，請確認 Worker 已更新。'},503)}
 }
 // Google Cloud TTS OAuth credentials are supplied as a Worker secret.
 let oauthCache;
@@ -32,11 +63,16 @@ async function googleToken(secret){
 async function tts(body,env,out){
  if(!env.GOOGLE_TTS_SERVICE_ACCOUNT)return out({error:'Google Chirp 3 HD 尚未設定服務帳戶 Secret'},503);
  if(!valid(body.text,200)||!['Kore','Puck'].includes(body.voice))return out({error:'語音參數不正確或文字超過 200 字'},400);
- try{let now=new Date().toISOString(),stub=env.QUOTA.get(env.QUOTA.idFromName('tts-global'));let q=await stub.fetch('https://quota.internal/',{method:'POST',body:JSON.stringify({day:'d'+now.slice(0,10),minute:'m'+now.slice(0,16),limit:80})});if(q.status===429)return out({error:'今日或每分鐘語音生成額度已達上限；已儲存音訊仍可播放。'},429);if(!q.ok)return out({error:'語音限額服務異常'},503);
+ try{
  let auth=await googleToken(env.GOOGLE_TTS_SERVICE_ACCOUNT);
+ let stub=env.QUOTA.get(env.QUOTA.idFromName('tts-global'));
+ let q=await stub.fetch('https://quota.internal/',{method:'POST',body:JSON.stringify({kind:'tts-reserve',chars:body.text.length})});
+ let usage=await q.json();
+ if(q.status===429)return out({error:usage.error,usage:usage.usage},429);
+ if(!q.ok||!Number.isInteger(usage.used))return out({error:'語音限額服務異常'},503);
  let r=await fetch('https://texttospeech.googleapis.com/v1/text:synthesize',{method:'POST',headers:{'Authorization':'Bearer '+auth.token,'Content-Type':'application/json','x-goog-user-project':auth.project},body:JSON.stringify({input:{text:body.text},voice:{languageCode:'ja-JP',name:'ja-JP-Chirp3-HD-'+body.voice},audioConfig:{audioEncoding:'MP3'}}),signal:AbortSignal.timeout(20000)});
  if(!r.ok){if(r.status===401)oauthCache=null;return out({error:'Google Chirp 3 HD 語音服務錯誤（'+r.status+'）'+(r.status===403?'：請檢查 Cloud TTS API、服務帳戶權限或帳單設定。':r.status===429?'：語音服務使用量受限。':'。')},r.status===429?429:502)}
- let data=await r.json();if(typeof data.audioContent!=='string'||!data.audioContent||data.audioContent.length>2000000)throw Error('音訊格式錯誤'); return out({data:{audio:data.audioContent,voice:body.voice}});
+ let data=await r.json();if(typeof data.audioContent!=='string'||!data.audioContent||data.audioContent.length>2000000)throw Error('音訊格式錯誤'); return out({data:{audio:data.audioContent,voice:body.voice,usage}});
  }catch(e){return out({error:['AbortError','TimeoutError'].includes(e?.name)?'Google Chirp 3 HD 連線逾時，請稍後再試。':/^(Google TTS|Google OAuth)/.test(e?.message||'')?e.message:'Google 語音服務暫時不可用，請確認認證設定。'},502)}
 }
 export default {async fetch(req,env){
@@ -51,6 +87,7 @@ export default {async fetch(req,env){
  if(!req.headers.get('Content-Type')?.includes('application/json'))return out({error:'格式不支援'},415);
  let body;try{const reader=req.body?.getReader();let size=0,parts=[];if(!reader)throw Error();while(true){let x=await reader.read();if(x.done)break;size+=x.value.byteLength;if(size>10000){await reader.cancel();return out({error:'請求過大'},413)}parts.push(x.value)}let bytes=new Uint8Array(size),offset=0;for(let p of parts){bytes.set(p,offset);offset+=p.length}body=JSON.parse(new TextDecoder().decode(bytes))}catch{return out({error:'無效 JSON'},400)}
  if(body?.action==='tts')return tts(body,env,out);
+ if(body?.action==='tts-usage')return ttsUsage(env,out);
  if(!env.GEMINI_API_KEY)return out({error:'Worker 尚未設定 Gemini API Key'},503);
  const health=body?.action==='health';
  let schema,prompt;
